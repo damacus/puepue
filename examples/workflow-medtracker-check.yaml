@@ -1,0 +1,24 @@
+id: 9cc219d3-7662-4a44-b575-4299e8ea2c76
+name: medtracker-check
+description: Submit one MedTracker check to the existing verification launcher.
+tags: {}
+inputs:
+  type: object
+  properties:
+    source:
+      type: string
+      description: Absolute path to the trusted MedTracker source checkout.
+    owner:
+      type: object
+      description: Optional thread and agent lineage for the submitting worker.
+      default: {}
+  required: [source]
+jobs:
+  - name: verification
+    steps:
+      - name: submit
+        task:
+          type: behavior
+          behavior: puepue
+          methodName: check
+          inputs: { cwd: "${{ inputs.source }}", owner: "${{ inputs.owner }}" }
