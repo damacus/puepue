@@ -324,6 +324,7 @@ fn supervise(mut job: Job, cwd: &str, args: &[String]) -> Result<()> {
         .stdout(log)
         .spawn()?;
     let Ok(mut child) = command
+        .env_remove("PUEPUE_HOME")
         .current_dir(cwd)
         .process_group(0)
         .stdout(writer.try_clone()?)

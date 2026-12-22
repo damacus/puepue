@@ -186,3 +186,37 @@ isolatedTest(
 		check((await wait(y.jobId)).state === "succeeded");
 	},
 );
+isolatedTest(
+	"a live dispatcher can lose its own checkout without failing another checkout",
+	async () => {
+		const here = Deno.cwd();
+		Deno.env.set("PUEPUE_HOME", here + "/store");
+		await Deno.mkdir("dispatcher/.swamp/puepue-target/release", {
+			recursive: true,
+		});
+		await Deno.copyFile(bin, "dispatcher/" + bin);
+		await manage("pause", { queue });
+		const first = await submit("/tmp", ["/bin/sleep", "2"], false, {
+			queue,
+		});
+		const second = await fire("survives");
+		Deno.chdir("dispatcher");
+		await manage("resume", { queue });
+		Deno.chdir(here);
+		for (
+			let i = 0;
+			i < 50 && (await inspect("status", first.jobId)).state === "queued";
+			i++
+		) {
+			await new Promise((r) => setTimeout(r, 40));
+		}
+		check((await inspect("status", first.jobId)).state === "running");
+		await Deno.remove("dispatcher", { recursive: true });
+		check((await wait(second.jobId)).state === "succeeded");
+	},
+);
+isolatedTest("shared store stays private to the runner", async () => {
+	Deno.env.set("PUEPUE_HOME", Deno.cwd() + "/store");
+	const j = await submit("/tmp", ["/bin/sh", "-c", 'test -z "$PUEPUE_HOME"']);
+	check((await wait(j.jobId)).exitCode === 0);
+});

@@ -99,12 +99,16 @@ when queues drain or only paused work remains. After an interruption,
 
 - Higher `priority` runs first among ready jobs. Ties use submission order.
   Set `dependsOn` to an array of existing job IDs. All must succeed.
-  A failed dependency leaves its dependants `blocked`.
+  A failed dependency leaves its dependants `blocked`. If a MedTracker
+  supervisor disappears, dependants stay queued until a validated launcher
+  result arrives or you cancel them.
 - Matching active requests share a job across agents. Set `deduplicate` to
   false to request a separate run. A queue-scoped `idempotencyKey` also
   reuses a completed result. Changing the request or source under the same
   key fails. The effective environment and parent job affect reuse. Labels and other
-  descriptive owner fields do not.
+  descriptive owner fields do not. Keys created before environment and
+  checkout tracking retain their original matching rules. New reservations
+  or replay settings require a new key.
 - Generic jobs have no timeout or retries by default. Set `timeoutSeconds`
   per attempt. Cancellation and timeouts send SIGTERM to the process group,
   then SIGKILL after `graceSeconds` (default 5) if the leader is still running.
@@ -200,7 +204,7 @@ user or accessible by the group or others. All participants can inspect and
 cancel generic work. Use the same runner version everywhere. Unsetting the
 variable returns to the checkout's own store. Existing records stay in place.
 
-The dispatcher starts supervisors in the submitting checkout. A missing
+The dispatcher uses each job’s submitting runner and checkout. A missing
 checkout fails its job and leaves the rest of the queue running. Supervisors
 refresh their ownership file every five seconds. Check
 `schedule.heartbeatAgeSeconds` alongside state. A stale timestamp alone never
@@ -229,7 +233,9 @@ Submit children with `owner.parentJobId`. They inherit the parent's ownership
 with caller fields taking precedence. Identical requests in distinct trees
 stay separate. Inspect descendants with `tree` and request cancellation with
 `cancelTree`, both taking `jobId`. Generic cancellation propagates to current
-generic descendants. MedTracker remains under launcher control.
+generic descendants. A MedTracker root is valid for `cancelTree`. The
+returned IDs identify only generic jobs asked to stop. Direct cancellation
+of a MedTracker job remains disabled.
 
 ```sh
 swamp behavior run puepue transfer --json \
@@ -331,7 +337,10 @@ keeps automatic merging off.
    requires green checks, active protection and all three secrets.
    When enabled, missing Swamp credentials fail the main build. Set
    `PUEPUE_RELEASES=false` to pause subsequent release runs.
-6. The release job downloads both published packages and checks their
+6. The release job checks the tag against the build commit before fetching
+   CI artifacts and again before upload. A mismatch stops the workflow and
+   may leave a release without archives. After upload, it downloads both
+   published packages and checks their
    SHA-256 files and GitHub attestations against the tagged commit, main
    ref and release workflow. Recheck using `ruby scripts/rollout.rb verify v0.2.0`
    with the actual tag. A failed check after upload requires investigation.

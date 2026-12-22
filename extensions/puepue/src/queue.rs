@@ -41,6 +41,8 @@ pub struct Schedule {
     pub source: Source,
     #[serde(default)]
     pub checkout: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    runner: Option<PathBuf>,
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_source: Option<Source>,
@@ -129,8 +131,14 @@ pub(crate) fn jobs() -> Result<Vec<Job>> {
     }
     Ok(result)
 }
-fn detached() -> Result<Command> {
-    let mut c = Command::new(env::current_exe()?);
+fn detached(schedule: Option<&Schedule>) -> Result<Command> {
+    // The dispatcher may outlive its own checkout. Launch each job from
+    // the runner that submitted it, including its completion callback.
+    let executable = match schedule.and_then(|m| m.runner.as_ref()) {
+        Some(path) => path.clone(),
+        None => env::current_exe()?,
+    };
+    let mut c = Command::new(executable);
     c.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -140,10 +148,66 @@ pub fn wake() -> Result<()> {
     let marker = lock("worker.lock")?;
     if marker.try_lock().is_ok() {
         drop(marker);
-        detached()?.arg("drain").spawn()?;
+        detached(None)?.arg("drain").spawn()?;
     }
     Ok(())
 }
+// The original digest used serde field order and omitted environment and
+// checkout. Only consult it for an explicit key on a pre-upgrade record.
+fn legacy_key_matches(
+    m: &Schedule,
+    args: &[String],
+    opts: &Options,
+    source: &Source,
+) -> Result<bool> {
+    if !m.checkout.as_os_str().is_empty()
+        || m.runner.is_some()
+        || opts.cpu != 0
+        || opts.memory_mib != 0
+        || opts.allow_replay
+        || opts.owner.get("parentJobId") != m.opts.owner.get("parentJobId")
+    {
+        return Ok(false);
+    }
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct LegacyOptions<'a> {
+        queue: &'a str,
+        group: &'a str,
+        owner: BTreeMap<String, String>,
+        labels: BTreeMap<String, String>,
+        priority: i32,
+        depends_on: &'a [Uuid],
+        timeout_seconds: u64,
+        grace_seconds: Option<u64>,
+        retries: u32,
+        backoff_seconds: Option<u64>,
+        callback: Option<&'a str>,
+        idempotency_key: Option<&'a str>,
+        deduplicate: Option<bool>,
+    }
+    let legacy = LegacyOptions {
+        queue: &opts.queue,
+        group: &opts.group,
+        owner: BTreeMap::new(),
+        labels: BTreeMap::new(),
+        priority: opts.priority,
+        depends_on: &opts.depends_on,
+        timeout_seconds: opts.timeout_seconds,
+        grace_seconds: opts.grace_seconds,
+        retries: opts.retries,
+        backoff_seconds: opts.backoff_seconds,
+        callback: opts.callback.as_deref(),
+        idempotency_key: None,
+        deduplicate: None,
+    };
+    let mut original = source.clone();
+    if original.commit.is_none() {
+        original.fingerprint = None;
+    }
+    Ok(source::digest(&serde_json::to_vec(&(args, legacy, original))?) == m.signature)
+}
+
 pub fn enqueue(args: &[String], mut opts: Options) -> Result<Job> {
     let check = args[0] == "check";
     if !Path::new(&args[1]).is_absolute()
@@ -206,7 +270,7 @@ pub fn enqueue(args: &[String], mut opts: Options) -> Result<Job> {
         let same_key = opts.idempotency_key.is_some()
             && m.opts.queue == opts.queue
             && m.opts.idempotency_key == opts.idempotency_key;
-        if same_key && signature != m.signature {
+        if same_key && signature != m.signature && !legacy_key_matches(m, args, &opts, &source)? {
             return Err("Idempotency key already has a different request".into());
         }
         if same_key
@@ -255,6 +319,7 @@ pub fn enqueue(args: &[String], mut opts: Options) -> Result<Job> {
             opts,
             source,
             checkout: env::current_dir()?,
+            runner: Some(env::current_exe()?),
             execution_source: None,
             sequence,
             session_state: None,
@@ -365,7 +430,7 @@ pub fn finish(job: &mut Job) -> Result<()> {
             Err(e) => return Err(e.into()),
         }
         atomic_write(&dir, "callback", b"pending")?;
-        if detached()?
+        if detached(job.schedule.as_ref())?
             .current_dir(checkout(
                 job.schedule.as_ref().ok_or("Missing callback checkout")?,
             ))
@@ -561,6 +626,12 @@ pub fn explain(id: Uuid) -> Result<Value> {
 }
 fn step() -> Result<bool> {
     let mut all = jobs()?;
+    // An unowned launcher can still publish a validated result.
+    let recovering: std::collections::BTreeSet<_> = all
+        .iter()
+        .filter(|j| j.kind == Kind::Medtracker && j.state == State::Unknown)
+        .map(|j| j.job_id)
+        .collect();
     let states: BTreeMap<_, _> = all.iter().map(|j| (j.job_id, j.state)).collect();
     let mut used = BTreeMap::<String, Usage>::new();
     for j in &all {
@@ -600,16 +671,17 @@ fn step() -> Result<bool> {
         }
         let deps = &m.opts.depends_on;
         if deps.iter().any(|k| {
-            matches!(
-                states.get(k),
-                None | Some(
-                    State::Failed
-                        | State::Cancelled
-                        | State::TimedOut
-                        | State::Blocked
-                        | State::Unknown
+            !recovering.contains(k)
+                && matches!(
+                    states.get(k),
+                    None | Some(
+                        State::Failed
+                            | State::Cancelled
+                            | State::TimedOut
+                            | State::Blocked
+                            | State::Unknown
+                    )
                 )
-            )
         }) {
             terminal(&mut j, State::Blocked, "Dependency did not succeed")?;
             watch = true;
@@ -639,7 +711,7 @@ fn step() -> Result<bool> {
             continue;
         }
         let attempt = m.attempt;
-        let mut worker = detached()?;
+        let mut worker = detached(Some(m))?;
         worker
             .env_clear()
             .envs(req.env)
@@ -724,7 +796,7 @@ pub fn start(id: Uuid, attempt: u32) -> Result<()> {
         return terminal(&mut job, State::Cancelled, "Cancelled before start");
     }
     if let Some(m) = job.schedule.as_mut()
-        && m.source.fingerprint.is_some()
+        && (m.source.commit.is_some() || m.source.fingerprint.is_some())
     {
         let actual = source::identify(&req.cwd);
         m.execution_source = (actual != m.source).then_some(actual);

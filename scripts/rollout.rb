@@ -93,10 +93,21 @@ class Rollout
     { releasesEnabled: true }
   end
 
-  def verify(tag)
+  def release_sha(tag)
     raise "Expected a release tag such as v0.2.0" unless /\Av\d+\.\d+\.\d+\z/.match?(tag)
 
-    sha = api("commits/#{tag}").fetch("sha")
+    api("commits/refs/tags/#{tag}").fetch("sha")
+  end
+
+  def check_tag(tag, build_sha)
+    sha = release_sha(tag)
+    raise "Release tag #{tag} points to #{sha}, but these archives were built from #{build_sha}" unless sha == build_sha
+
+    { tag: tag, sha: sha }
+  end
+
+  def verify(tag)
+    sha = release_sha(tag)
     Dir.mktmpdir do |dir|
       command("gh", "release", "download", tag, "-R", REPO, "--dir", dir, "--pattern", "puepue-*")
       ARCHIVES.each do |name|
@@ -118,9 +129,10 @@ class Rollout
     when ["protect"], ["protect", "--apply"], ["enable"], ["enable", "--apply"]
       configure(args.first, args.last == "--apply")
     else
+      return check_tag(args[1], args[2]) if args.length == 3 && args.first == "check-tag"
       return verify(args.last) if args.length == 2 && args.first == "verify"
 
-      raise "Usage: rollout.rb [status | protect [--apply] | enable [--apply] | verify TAG]"
+      raise "Usage: rollout.rb [status | protect [--apply] | enable [--apply] | check-tag TAG SHA | verify TAG]"
     end
   end
 end

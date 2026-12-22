@@ -72,3 +72,139 @@ isolatedTest("abandoned jobs release capacity without replay", async () => {
 	check((await inspect("status", b.jobId)).state === "succeeded");
 	check((await inspect("status", a.jobId)).state === "unknown");
 });
+async function pendingLauncher() {
+	await manage("pause", { queue: "default" });
+	const a = await submit("/tmp", ["/bin/true"]);
+	const dir = ".swamp/puepue/" + a.jobId;
+	const job = JSON.parse(await Deno.readTextFile(dir + "/state"));
+	job.kind = "medtracker";
+	job.state = "running";
+	job.schedule.queue = "medtracker";
+	await Deno.writeTextFile(dir + "/state", JSON.stringify(job));
+	return { dir, job };
+}
+isolatedTest(
+	"dependants wait for a missing launcher receipt and follow its outcome",
+	async () => {
+		for (const state of ["succeeded", "failed"]) {
+			const { dir, job } = await pendingLauncher();
+			const child = await submit("/tmp", ["/usr/bin/true"], false, {
+				dependsOn: [job.jobId],
+			});
+			await manage("resume", { queue: "default" });
+			await new Promise((r) => setTimeout(r, 650));
+			const before = await inspect("status", child.jobId);
+			await Deno.writeTextFile(
+				dir + "/receipt",
+				JSON.stringify({
+					...job,
+					state,
+					exitCode: state === "failed" ? 1 : 0,
+					recoveredFromLauncher: true,
+				}),
+			);
+			await Deno.rename(dir + "/receipt", dir + "/completion");
+			check(before.state === "queued");
+			check(
+				(await inspect("wait", child.jobId)).state ===
+					(state === "failed" ? "blocked" : "succeeded"),
+			);
+		}
+	},
+);
+isolatedTest(
+	"cancelTree skips a MedTracker root and cancels generic descendants",
+	async () => {
+		const { dir, job } = await pendingLauncher();
+		const child = await submit("/tmp", ["/bin/true"], false, {
+			owner: { parentJobId: job.jobId },
+		});
+		const result = await manage("cancelTree", { jobId: job.jobId });
+		check(result.ids?.length === 1 && result.ids[0] === child.jobId);
+		check((await inspect("wait", child.jobId)).state === "cancelled");
+		for await (const e of Deno.readDir(dir)) check(e.name !== "cancel");
+	},
+);
+isolatedTest(
+	"existing keys reuse pre-upgrade results but reject different commands",
+	async () => {
+		const options = { idempotencyKey: "old" };
+		const first = await submit("/tmp", ["/bin/true"], false, options);
+		await inspect("wait", first.jobId);
+		const path = ".swamp/puepue/" + first.jobId + "/completion";
+		const job = JSON.parse(await Deno.readTextFile(path));
+		for (
+			const key of [
+				"checkout",
+				"cpu",
+				"memoryMib",
+				"allowReplay",
+				"runner",
+			]
+		) delete job.schedule[key];
+		// Captured from the original runner at 900fc75 for this exact submission.
+		job.schedule.signature =
+			"38f5e7491edf01c519850fa6ae47dffee76d7be5f5d2df30395b51614c74ff5e";
+		await Deno.writeTextFile(path, JSON.stringify(job));
+		check(
+			(await submit("/tmp", ["/bin/true"], false, options)).jobId ===
+				first.jobId,
+		);
+		for (
+			const [exe, cpu] of [["/bin/false", 1], ["/bin/true", 2]] as const
+		) {
+			let rejected = false;
+			try {
+				await submit("/tmp", [exe], false, { ...options, cpu });
+			} catch (e) {
+				rejected = String(e).includes("Idempotency key");
+			}
+			check(rejected);
+		}
+	},
+);
+isolatedTest(
+	"execution commit is checked even without a submission fingerprint",
+	async () => {
+		const cwd = await Deno.makeTempDir();
+		const git = async (...args: string[]) =>
+			check(
+				(await new Deno.Command("/usr/bin/git", { cwd, args }).output())
+					.success,
+			);
+		const commit = () =>
+			git(
+				"-c",
+				"user.name=Fixture",
+				"-c",
+				"user.email=test@example.invalid",
+				"-c",
+				"commit.gpgsign=false",
+				"-c",
+				"core.hooksPath=/dev/null",
+				"commit",
+				"-qm",
+				"fixture",
+				"--allow-empty",
+			);
+		try {
+			await git("init", "-q");
+			await commit();
+			await manage("pause", { queue: "default" });
+			const a = await submit(cwd, ["/bin/true"]);
+			const path = ".swamp/puepue/" + a.jobId + "/state";
+			const job = JSON.parse(await Deno.readTextFile(path));
+			job.schedule.source.fingerprint = null;
+			await Deno.writeTextFile(path, JSON.stringify(job));
+			await commit();
+			await manage("resume", { queue: "default" });
+			const actual = (await inspect("wait", a.jobId)).schedule
+				?.executionSource;
+			check(
+				actual?.commit && actual.commit !== a.schedule?.source.commit,
+			);
+		} finally {
+			await Deno.remove(cwd, { recursive: true });
+		}
+	},
+);

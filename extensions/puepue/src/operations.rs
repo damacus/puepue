@@ -68,15 +68,18 @@ fn family(id: Uuid, all: &[Job]) -> BTreeSet<Uuid> {
         }
     }
 }
-pub fn cancel_tree(id: Uuid) -> Result<()> {
+pub fn cancel_tree(id: Uuid) -> Result<Vec<Uuid>> {
+    let mut cancelled = Vec::new();
     let all = jobs()?;
     let ids = family(id, &all);
     for j in all {
         if ids.contains(&j.job_id) && j.active() && j.kind == Kind::Command {
             fs::write(directory(j.job_id).join("cancel"), [])?;
+            cancelled.push(j.job_id);
         }
     }
-    wake()
+    wake()?;
+    Ok(cancelled)
 }
 fn age(path: &Path) -> Option<u64> {
     Some(
@@ -358,11 +361,8 @@ pub fn handle(args: &[String]) -> Result<bool> {
                 "cancelTree" => {
                     let _gate = guard()?;
                     let id = key()?;
-                    if snapshot(id)?.kind == Kind::Medtracker {
-                        return Err("Leave verification under launcher control".into());
-                    }
-                    cancel_tree(id)?;
-                    json!({"ids":family(id,&jobs()?)})
+                    snapshot(id)?;
+                    json!({"ids":cancel_tree(id)?})
                 }
                 _ => {
                     let _gate = guard()?;

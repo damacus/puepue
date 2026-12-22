@@ -17,7 +17,7 @@ class FakeHub < Rollout
 
   def api(path, *flags, input: "")
     case path
-    when "commits/main", "commits/v0.2.0" then { "sha" => heads.shift || "a" * 40 }
+    when "commits/main", "commits/refs/tags/v0.2.0" then { "sha" => heads.shift || "a" * 40 }
     when /check-runs/ then { "check_runs" => checks }
     when "rulesets?per_page=100" then ruleset ? [ruleset.merge("id" => 7)] : []
     when "rulesets/7" then ruleset
@@ -87,6 +87,14 @@ class RolloutTest < Minitest::Test
     @hub.secrets = Rollout::SECRETS
     @hub.run(%w[enable --apply])
     assert_equal %i[protect enable], @hub.writes
+  end
+
+  def test_release_requires_the_build_commit_before_upload
+    sha = "a" * 40
+    assert_equal sha, @hub.run(["check-tag", "v0.2.0", sha])[:sha]
+    error = assert_raises(RuntimeError) { @hub.run(["check-tag", "v0.2.0", "b" * 40]) }
+    assert_match(/archives were built from/, error.message)
+    assert_raises(RuntimeError) { @hub.run(["check-tag", "main", sha]) }
   end
 
   def test_verifies_both_archives_for_tagged_commit
