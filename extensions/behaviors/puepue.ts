@@ -5,10 +5,13 @@ import {
 	inspect,
 	manage,
 	options,
+	owner,
 	report,
 	submit,
 	summary,
+	template,
 	tracking,
+	transfer,
 } from "../puepue/client.ts";
 type Job = z.infer<typeof report>;
 type Context = {
@@ -53,9 +56,10 @@ const args = options.extend({
 		(a) => a[0]?.startsWith("/"),
 	),
 });
+/** Schedule and inspect local jobs, with optional sharing across trusted Swamp checkouts. */
 export const behavior = {
 	type: "@damacus/puepue",
-	version: "2026.12.21.3",
+	version: "2026.12.22.1",
 	globalArguments: z.object({}),
 	resources: {
 		summary: {
@@ -72,6 +76,36 @@ export const behavior = {
 		},
 	},
 	methods: {
+		explain: admin(
+			"explain",
+			"Explain queue placement and estimated start",
+		),
+		tree: admin("tree", "List this job and descendants"),
+		cancelTree: admin("cancelTree", "Cancel generic jobs in this tree"),
+		session: admin("session", "Refresh or end a session heartbeat"),
+		prune: admin("prune", "Preview or remove expired job records"),
+		retry: operation("retry", "Retry a failed replayable job"),
+		requeue: operation(
+			"requeue",
+			"Submit a completed replayable job again",
+		),
+		transfer: {
+			description: "Update job ownership without changing ancestry",
+			arguments: z.object({ jobId: id, owner }),
+			execute: async (
+				input: { jobId: string; owner: z.infer<typeof owner> },
+				ctx: Context,
+			) => save(ctx, await transfer(input.jobId, input.owner)),
+		},
+		template: {
+			description: "Submit a trusted local template",
+			arguments: options.extend({ name: z.string().min(1) }),
+			execute: async (
+				input: z.infer<typeof options> & { name: string },
+				ctx: Context,
+			) => save(ctx, await template(input.name, input)),
+		},
+
 		configure: admin(
 			"configure",
 			"Set concurrency and resource thresholds",

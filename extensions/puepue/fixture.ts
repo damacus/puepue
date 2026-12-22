@@ -2,6 +2,8 @@
 export function isolatedTest(name: string, run: () => Promise<void>) {
 	Deno.test(name, async () => {
 		const original = Deno.cwd();
+		const previous = Deno.env.get("PUEPUE_HOME");
+		Deno.env.delete("PUEPUE_HOME");
 		const root = await Deno.makeTempDir({ prefix: "puepue-test-" });
 		const bin = ".swamp/puepue-target/release";
 		try {
@@ -11,6 +13,8 @@ export function isolatedTest(name: string, run: () => Promise<void>) {
 			await run();
 		} finally {
 			Deno.chdir(original);
+			if (previous) Deno.env.set("PUEPUE_HOME", previous);
+			else Deno.env.delete("PUEPUE_HOME");
 			await Deno.remove(root, { recursive: true });
 		}
 	});

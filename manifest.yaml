@@ -1,0 +1,14 @@
+manifestVersion: 1
+name: "@damacus/puepue"
+version: "2026.12.22.1"
+description: Run local background jobs with shared queues and agent ownership.
+repository: https://github.com/damacus/puepue
+behaviors:
+  - puepue.ts
+additionalFiles:
+  - README.md
+  - examples/puepue.yaml
+  - examples/workflow-medtracker-check.yaml
+platforms:
+  - darwin-aarch64
+  - linux-x86_64

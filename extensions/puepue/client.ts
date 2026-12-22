@@ -27,6 +27,9 @@ export const tracking = z.object({
 	callback: name.optional(),
 });
 export const options = tracking.extend({
+	cpu: z.int().min(1).max(1000000).optional(),
+	memoryMib: z.int().nonnegative().max(1000000000).optional(),
+	allowReplay: z.boolean().optional(),
 	queue: name.optional(),
 	priority: z.int().min(-1000).max(1000).optional(),
 	dependsOn: z.array(id).optional(),
@@ -36,6 +39,12 @@ export const options = tracking.extend({
 	backoffSeconds: z.int().min(0).max(3600).optional(),
 });
 const schedule = z.object({
+	cpu: z.number().optional(),
+	memoryMib: z.number().optional(),
+	allowReplay: z.boolean().optional(),
+	checkout: z.string().optional(),
+	sessionState: z.string().nullish(),
+	heartbeatAgeSeconds: z.number().nullish(),
 	owner,
 	labels: z.record(z.string(), z.string()),
 	queue: z.string(),
@@ -95,7 +104,9 @@ export const report = z.object({
 });
 async function invoke(args: string[]): Promise<unknown> {
 	const env: Record<string, string> = {};
-	for (const name of ["PATH", "HOME", "USER", "LANG", "TMPDIR"]) {
+	for (
+		const name of ["PATH", "HOME", "USER", "LANG", "TMPDIR", "PUEPUE_HOME"]
+	) {
 		const value = Deno.env.get(name);
 		if (value) env[name] = value;
 	}
@@ -114,6 +125,10 @@ async function invoke(args: string[]): Promise<unknown> {
 	return JSON.parse(decode(result.stdout));
 }
 const policy = z.object({
+	cpu: z.int().positive().optional(),
+	memoryMib: z.int().positive().optional(),
+	perAgent: z.int().positive().optional(),
+	ageSeconds: z.int().nonnegative().optional(),
 	queue: name,
 	concurrency: z.int().min(1).max(128).optional(),
 	minFreeMib: z.int().nonnegative().optional(),
@@ -129,6 +144,15 @@ const filters = z.object({
 	...owner.shape,
 });
 export const actions = {
+	explain: z.object({ jobId: id }),
+	tree: z.object({ jobId: id }),
+	cancelTree: z.object({ jobId: id }),
+	session: z.object({ sessionId: tag, ended: z.boolean().optional() }),
+	prune: z.object({
+		days: z.int().positive(),
+		queue: name.optional(),
+		apply: z.boolean().optional(),
+	}),
 	configure: policy,
 	pause: policy.pick({ queue: true }),
 	resume: policy.pick({ queue: true }),
@@ -137,9 +161,24 @@ export const actions = {
 	metrics: filters,
 };
 export const summary = z.object({
+	ids: z.array(id).optional(),
+	applied: z.boolean().optional(),
+	sessionState: z.string().optional(),
+	decision: z.object({
+		state: report.shape.state,
+		ahead: z.number(),
+		reasons: z.array(z.string()),
+		effectivePriority: z.number(),
+		estimatedStartMs: z.number().nullable(),
+		samples: z.number(),
+	}).optional(),
 	jobs: z.array(report).optional(),
 	metrics: z.record(z.string(), z.number()).optional(),
 	policy: z.object({
+		cpu: z.number().nullish(),
+		memoryMib: z.number().nullish(),
+		perAgent: z.number().nullish(),
+		ageSeconds: z.number().nullish(),
 		queue: name,
 		paused: z.boolean(),
 		concurrency: z.number().nullable(),
@@ -153,13 +192,7 @@ export async function manage(action: keyof typeof actions, input: unknown) {
 		await invoke([action, JSON.stringify(actions[action].parse(input))]),
 	);
 }
-export async function submit(
-	cwd: string,
-	argv: string[],
-	check = false,
-	input: z.input<typeof options> = {},
-) {
-	const settings = (check ? tracking : options).parse(input);
+function identify(settings: z.input<typeof tracking>) {
 	const detected = Object.fromEntries(
 		Object.entries({
 			threadId: "CODEX_THREAD_ID",
@@ -178,17 +211,35 @@ export async function submit(
 		...settings,
 		owner: owner.parse({ ...detected, ...settings.owner }),
 	};
+	return metadata;
+}
+export async function submit(
+	cwd: string,
+	argv: string[],
+	check = false,
+	input: z.input<typeof options> = {},
+) {
+	const settings = (check ? tracking : options).parse(input);
+
 	return report.parse(
 		await invoke([
 			check ? "check" : "submit",
-			JSON.stringify(metadata),
+			JSON.stringify(identify(settings)),
 			cwd,
 			...(check ? [] : argv),
 		]),
 	);
 }
 export async function inspect(
-	action: "status" | "result" | "logs" | "wait" | "cancel" | "attach",
+	action:
+		| "status"
+		| "result"
+		| "logs"
+		| "wait"
+		| "cancel"
+		| "attach"
+		| "retry"
+		| "requeue",
 	jobId: string,
 ) {
 	const job = report.parse(await invoke([action, id.parse(jobId)]));
@@ -204,4 +255,23 @@ export async function inspect(
 		];
 	}
 	return job;
+}
+export async function transfer(jobId: string, fields: z.input<typeof owner>) {
+	return report.parse(
+		await invoke([
+			"transfer",
+			JSON.stringify({
+				jobId: id.parse(jobId),
+				owner: owner.parse(fields),
+			}),
+		]),
+	);
+}
+export async function template(name: string, input: z.input<typeof options>) {
+	return report.parse(
+		await invoke([
+			"template",
+			JSON.stringify({ name, options: identify(options.parse(input)) }),
+		]),
+	);
 }
