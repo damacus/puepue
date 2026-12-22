@@ -1,0 +1,13 @@
+[package]
+name = "puepue"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+nix = { version = "=0.32.0", features = ["signal", "process"] }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+uuid = { version = "=1.29.3", features = ["v4", "serde"] }
+regex = "=1.13.2"
+sha2 = "=0.10.9"
