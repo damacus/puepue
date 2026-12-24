@@ -46,7 +46,8 @@ for name in check package smoke; do
 done
 echo body > .git/body
 echo 'Test licence file' > LICENSE
-git add LICENSE scripts
+echo 'root = true' > .editorconfig
+git add .editorconfig LICENSE scripts
 echo "bin/" >> .git/info/exclude
 git commit -qm 'feat: test branch'
 reject() {
