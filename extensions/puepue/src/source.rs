@@ -53,9 +53,10 @@ pub fn identify(dir: &str) -> Source {
     let commit = git(path, &["rev-parse", "--verify", "HEAD"])
         .and_then(|b| String::from_utf8(b).ok())
         .map(|v| v.trim_end().to_owned());
-    let fingerprint = commit
-        .as_deref()
-        .and_then(|c| fingerprint(Path::new(&repository), c));
+    let fingerprint = fingerprint(
+        Path::new(&repository),
+        commit.as_deref().unwrap_or("unborn"),
+    );
     Source {
         repository,
         commit,

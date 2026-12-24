@@ -1,0 +1,112 @@
+name: CI
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    name: Test (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            platform: darwin-aarch64
+            sha: 208694ae594a9337cfff255ab836a5296273c31236f9ee69dac508fb9ce67ca1
+          - os: ubuntu-24.04
+            platform: linux-x86_64
+            sha: d278ca1fbbdcda822f5f93041488627b45be345b58f460530158df6be81ace90
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2.0.5
+        with:
+          deno-version: v2.9.9
+      - name: Install Rust
+        run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt,clippy
+      - name: Build, lint and test
+        env:
+          RUSTUP_TOOLCHAIN: 1.100.1
+        run: scripts/check.sh
+      - name: Install verified Swamp CLI
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          SHA: ${{ matrix.sha }}
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 "https://github.com/swamp-club/swamp/releases/download/v20261222.022510.0-sha.113923f9/swamp-$PLATFORM" -o swamp
+          echo "$SHA  swamp" | shasum -a 256 -c -
+          chmod +x swamp
+          ./swamp --version
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+      - name: Test archive and installed runner
+        run: |
+          scripts/package.sh
+          scripts/smoke.sh --offline
+      - name: Run authenticated Swamp workflow on trusted main
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          RELEASES: ${{ vars.PUEPUE_RELEASES == 'true' }}
+          SWAMP_API_KEY: ${{ secrets.SWAMP_API_KEY }}
+          SWAMP_SIGNIN_TOKEN: ${{ secrets.SWAMP_SIGNIN_TOKEN }}
+        run: |
+          if [[ -n "$SWAMP_API_KEY" && -n "$SWAMP_SIGNIN_TOKEN" ]]; then
+            scripts/smoke.sh
+          elif [[ "$RELEASES" == true ]]; then
+            echo "::error::Release builds need authenticated Swamp verification."
+            exit 1
+          else
+            echo "::warning::Swamp credentials unavailable. Only offline installation tested."
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: puepue-${{ matrix.platform }}
+          path: .swamp/dist/*
+          if-no-files-found: error
+  audit:
+    name: Audit dependencies
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2.0.5
+        with:
+          deno-version: v2.9.9
+      - name: Test rollout controls
+        run: |
+          ruby scripts/rollout_test.rb
+          scripts/publish_test.sh
+      - run: deno audit --lock=deno.lock
+      - name: Run RustSec audit
+        run: |
+          curl -fsSL --retry 3 https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.23.0/cargo-audit-x86_64-unknown-linux-gnu-v0.23.0.tgz -o "$RUNNER_TEMP/audit.tgz"
+          cd "$RUNNER_TEMP"
+          echo 'b77993532b253fcbf550996d7716465ec3d734d4e74e7f87bfb65a19add0fb59  audit.tgz' | sha256sum -c -
+          tar xzf audit.tgz
+          "$(find . -name cargo-audit -type f -print -quit)" audit --file "$GITHUB_WORKSPACE/extensions/puepue/Cargo.lock"
+  required:
+    name: Puepue checks
+    if: always()
+    needs: [test, audit]
+    runs-on: ubuntu-24.04
+    steps:
+      - run: test "${{ needs.test.result }}" = success && test "${{ needs.audit.result }}" = success
+  release:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.PUEPUE_RELEASES == 'true'
+    needs: required
+    uses: ./.github/workflows/release.yml
+    permissions:
+      contents: write
+      pull-requests: write
+      attestations: write
+      id-token: write
+    secrets:
+      RELEASE_PLEASE_TOKEN: ${{ secrets.RELEASE_PLEASE_TOKEN }}

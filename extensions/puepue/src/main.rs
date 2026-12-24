@@ -1,5 +1,6 @@
 mod launcher;
 mod logs;
+mod operations;
 mod queue;
 mod source;
 use nix::sys::signal::{Signal, killpg};
@@ -21,7 +22,11 @@ use std::{
 use uuid::Uuid;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-const ROOT: &str = ".swamp/puepue";
+fn root() -> PathBuf {
+    env::var_os("PUEPUE_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(".swamp/puepue"))
+}
 
 #[derive(Serialize, Deserialize, PartialEq, Clone, Copy)]
 #[serde(rename_all = "lowercase")]
@@ -97,7 +102,7 @@ fn atomic_write(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 fn directory(id: Uuid) -> PathBuf {
-    Path::new(ROOT).join(id.to_string())
+    root().join(id.to_string())
 }
 fn decode(id: Uuid, bytes: &[u8]) -> Result<Job> {
     let job: Job = serde_json::from_slice(bytes)?;
@@ -146,7 +151,7 @@ fn expire(dir: &Path, id: Uuid) -> Result<()> {
     Ok(())
 }
 fn sweep() -> Result<()> {
-    for entry in fs::read_dir(ROOT)? {
+    for entry in fs::read_dir(root())? {
         let entry = entry?;
         if !entry.file_type()?.is_dir() {
             continue;
@@ -174,7 +179,10 @@ fn snapshot(id: Uuid) -> Result<Job> {
         if owner.try_exists()? {
             let lock = File::open(owner)?;
             match lock.try_lock_shared() {
-                Err(TryLockError::WouldBlock) => return Ok(job),
+                Err(TryLockError::WouldBlock) => {
+                    operations::overlay(&mut job)?;
+                    return Ok(job);
+                }
                 Err(TryLockError::Error(e)) => return Err(e.into()),
                 Ok(()) => job = load(id)?,
             }
@@ -192,9 +200,8 @@ fn snapshot(id: Uuid) -> Result<Job> {
                     State::Failed
                 };
                 job.failure = (code != 0).then(|| format!("Launcher exited with status {code}"));
-                if let Some(m) = job.schedule.as_mut() {
-                    m.finished_ms = Some(queue::now());
-                    job.publish(&directory(id))?;
+                if job.schedule.is_some() {
+                    queue::finish(&mut job)?;
                 } else {
                     atomic_write(&directory(id), "state", &serde_json::to_vec(&job)?)?;
                 }
@@ -204,6 +211,7 @@ fn snapshot(id: Uuid) -> Result<Job> {
             job.failure = Some("Supervisor unavailable".into());
         }
     }
+    operations::overlay(&mut job)?;
     Ok(job)
 }
 
@@ -233,7 +241,7 @@ fn query(action: &str, id: Uuid) -> Result<Job> {
             let _gate = queue::guard()?;
             job = snapshot(id)?;
             if job.active() {
-                fs::write(dir.join("cancel"), [])?;
+                operations::cancel_tree(id)?;
                 if matches!(job.state, State::Queued | State::Retrying) {
                     queue::wake()?;
                 }
@@ -251,6 +259,25 @@ fn query(action: &str, id: Uuid) -> Result<Job> {
     Ok(job)
 }
 
+fn complete_attempt(mut job: Job, start: Instant) -> Result<()> {
+    let dir = directory(job.job_id);
+    let cancel = dir.join("cancel");
+    let m = job.schedule.as_mut().ok_or("Missing schedule")?;
+    m.run_ms += start.elapsed().as_millis() as u64;
+    if matches!(job.state, State::TimedOut | State::Failed)
+        && m.attempt <= m.opts.retries
+        && !cancel.exists()
+    {
+        m.ready_ms = queue::now()
+            + 1000 * (m.opts.backoff_seconds.unwrap_or(1) * 2_u64.pow(m.attempt - 1)).min(3600);
+        job.state = State::Retrying;
+        job.publish(&dir)?;
+        let _gate = queue::guard()?;
+        queue::wake()?;
+        return Ok(());
+    }
+    queue::finish(&mut job)
+}
 fn supervise(mut job: Job, cwd: &str, args: &[String]) -> Result<()> {
     let dir = directory(job.job_id);
     let start = Instant::now();
@@ -262,7 +289,7 @@ fn supervise(mut job: Job, cwd: &str, args: &[String]) -> Result<()> {
     let log = File::options()
         .write(true)
         .create(true)
-        .truncate(true)
+        .truncate(false)
         .mode(0o600)
         .open(dir.join("output.log"))?;
     let mut command = if job.kind == Kind::Medtracker {
@@ -278,6 +305,13 @@ fn supervise(mut job: Job, cwd: &str, args: &[String]) -> Result<()> {
         fish
     } else {
         let (program, rest) = args.split_first().ok_or("Missing executable")?;
+        // Some execution layers report ENOENT as a child exit of 127.
+        // Preserve the distinction from a real command that returns 127.
+        if !Path::new(program).is_file() || !Path::new(cwd).is_dir() {
+            job.state = State::Failed;
+            job.failure = Some("Could not start executable".into());
+            return complete_attempt(job, start);
+        }
         let mut cmd = Command::new(program);
         cmd.args(rest);
         cmd
@@ -290,6 +324,7 @@ fn supervise(mut job: Job, cwd: &str, args: &[String]) -> Result<()> {
         .stdout(log)
         .spawn()?;
     let Ok(mut child) = command
+        .env_remove("PUEPUE_HOME")
         .current_dir(cwd)
         .process_group(0)
         .stdout(writer.try_clone()?)
@@ -300,11 +335,18 @@ fn supervise(mut job: Job, cwd: &str, args: &[String]) -> Result<()> {
         job.failure = Some("Could not start executable".into());
         drop(command);
         let _ = filter.wait();
-        return queue::finish(&mut job);
+        return complete_attempt(job, start);
     };
     drop(command);
+    let _ = atomic_write(&dir, "group", child.id().to_string().as_bytes());
+    let mut heartbeat = Instant::now();
     let cancel = dir.join("cancel");
     loop {
+        if heartbeat.elapsed() >= Duration::from_secs(5) {
+            let _ = File::open(dir.join("owner"))
+                .and_then(|f| f.set_modified(std::time::SystemTime::now()));
+            heartbeat = Instant::now();
+        }
         if let Some(status) = child.try_wait()? {
             let deadline = Instant::now() + Duration::from_secs(2);
             job.log_incomplete = Some(loop {
@@ -336,23 +378,7 @@ fn supervise(mut job: Job, cwd: &str, args: &[String]) -> Result<()> {
                 });
                 State::Failed
             };
-            let m = job.schedule.as_mut().ok_or("Missing schedule")?;
-            m.run_ms += start.elapsed().as_millis() as u64;
-            if matches!(job.state, State::TimedOut | State::Failed)
-                && m.attempt <= m.opts.retries
-                && !cancel.exists()
-            {
-                m.ready_ms = queue::now()
-                    + 1000
-                        * (m.opts.backoff_seconds.unwrap_or(1) * 2_u64.pow(m.attempt - 1))
-                            .min(3600);
-                job.state = State::Retrying;
-                job.publish(&dir)?;
-                let _gate = queue::guard()?;
-                queue::wake()?;
-                return Ok(());
-            }
-            return queue::finish(&mut job);
+            return complete_attempt(job, start);
         }
         // Only this supervisor can signal the group. An unreaped child retains its PID.
         if let Some(t) = stopping
@@ -400,7 +426,13 @@ fn follow(id: Uuid) -> Result<()> {
     }
 }
 fn main() -> Result<()> {
+    if env::var_os("PUEPUE_HOME").is_some() {
+        operations::validate_home()?;
+    }
     let args: Vec<_> = env::args().skip(1).collect();
+    if operations::handle(&args)? {
+        return Ok(());
+    }
     let job = match args.as_slice() {
         [op] if op == "filter" => {
             let out = std::io::stdout();

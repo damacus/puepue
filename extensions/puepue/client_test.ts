@@ -16,6 +16,10 @@ isolatedTest("literal argv, private logs and terminal replay", async () => {
 isolatedTest("exit failure and spawn failure are distinct", async () => {
 	for (
 		const [argv, code] of [[["/bin/sh", "-c", "exit 7"], 7], [[
+			"/bin/sh",
+			"-c",
+			"exit 127",
+		], 127], [[
 			"/no/such/program",
 		], null]] as const
 	) {

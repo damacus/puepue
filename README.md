@@ -5,7 +5,7 @@ extension, Rust runner, tests and optional integration examples.
 
 ## Install in a Swamp checkout
 
-On macOS, set PUEPUE to the absolute path of this repository. In your
+For a source install on macOS ARM64 or Linux x86-64, set PUEPUE to the absolute path of this repository. In your
 existing Swamp checkout, copy the behaviour and runner sources and install
 the example model if the name is available. Check for local changes first.
 
@@ -99,11 +99,16 @@ when queues drain or only paused work remains. After an interruption,
 
 - Higher `priority` runs first among ready jobs. Ties use submission order.
   Set `dependsOn` to an array of existing job IDs. All must succeed.
-  A failed dependency leaves its dependants `blocked`.
+  A failed dependency leaves its dependants `blocked`. If a MedTracker
+  supervisor disappears, dependants stay queued until a validated launcher
+  result arrives or you cancel them.
 - Matching active requests share a job across agents. Set `deduplicate` to
   false to request a separate run. A queue-scoped `idempotencyKey` also
   reuses a completed result. Changing the request or source under the same
-  key fails. Labels and owner metadata do not change request identity.
+  key fails. The effective environment and parent job affect reuse. Labels and other
+  descriptive owner fields do not. Keys created before environment and
+  checkout tracking retain their original matching rules. New reservations
+  or replay settings require a new key.
 - Generic jobs have no timeout or retries by default. Set `timeoutSeconds`
   per attempt. Cancellation and timeouts send SIGTERM to the process group,
   then SIGKILL after `graceSeconds` (default 5) if the leader is still running.
@@ -116,9 +121,9 @@ when queues drain or only paused work remains. After an interruption,
   This records provenance without freezing the checkout. Outside Git, commit
   and fingerprint are null. MedTracker's launcher validates its own snapshot.
 
-Queue records live under `.swamp/puepue`. Pending requests retain the working
+By default, queue records live under `.swamp/puepue`. Pending requests retain the working
 directory, argument vector and selected environment until the last attempt
-starts or the job finishes. Keep secrets and clinical data out of metadata,
+starts or the job finishes. Replay is an explicit retention exception. Keep secrets and clinical data out of metadata,
 keys and command arguments. Result history persists after log expiry.
 
 ## Optional MedTracker check
@@ -143,7 +148,7 @@ swamp data query 'workflowRunId == latestRun("medtracker-check")' \
 Copy the returned jobId into the following command. Replace `wait` with
 `status` or `result` for an immediate snapshot, or `logs` for the local
 logPath. The `cancel` method asks a generic command's process group to stop
-with SIGTERM. It refuses active MedTracker jobs to protect verification leases.
+with SIGTERM. It also cancels generic descendants. It refuses active MedTracker jobs to protect verification leases.
 
 ```sh
 swamp behavior run puepue wait --input jobId=YOUR_JOB_ID --json --no-telemetry \
@@ -188,3 +193,166 @@ env CARGO_BUILD_BUILD_DIR="$PWD/.swamp/puepue-build" \
   cargo test --locked --release -j 1 --manifest-path extensions/puepue/Cargo.toml \
   --target-dir .swamp/puepue-target
 ```
+
+## Shared scheduling
+
+For queues shared by trusted checkouts on the same machine, export
+`PUEPUE_HOME` to the same absolute, private directory outside the worktrees
+in each shell. Use a local filesystem with file locks. The runner creates
+the directory with mode 0700 and rejects a shared directory owned by another
+user or accessible by the group or others. All participants can inspect and
+cancel generic work. Use the same runner version everywhere. Unsetting the
+variable returns to the checkout's own store. Existing records stay in place.
+
+The dispatcher uses each job’s submitting runner and checkout. A missing
+checkout fails its job and leaves the rest of the queue running. Supervisors
+refresh their ownership file every five seconds. Check
+`schedule.heartbeatAgeSeconds` alongside state. A stale timestamp alone never
+revokes a lock. An abandoned job stays unknown and holds capacity while
+its recorded process group is alive.
+
+```sh
+swamp behavior run puepue configure --json \
+  --input '{"queue":"builds","concurrency":4,"cpu":8,"memoryMib":4096,"perAgent":2,"ageSeconds":60}'
+swamp behavior run puepue submit --json --literal-inputs \
+  --input '{"queue":"builds","cwd":"/tmp","argv":["/bin/echo","hello"],"cpu":2,"memoryMib":256,"owner":{"agentId":"worker"}}'
+swamp behavior run puepue explain --json --input jobId=YOUR_JOB_ID
+```
+
+Reservations account for declared usage within a queue. They do not enforce
+OS resource limits. A request larger than the budget waits for a policy
+change. Agent quotas use agent ID, then thread ID, then session ID, with a
+shared fallback for unidentified callers. Waiting jobs gain one priority
+point per `ageSeconds` (default 60, zero disables ageing). The `decision`
+in an explanation lists holds and jobs ahead. Its optional `estimatedStartMs`
+is an approximate Unix timestamp based on mean runtime and queue capacity.
+
+## Lineage and sessions
+
+Submit children with `owner.parentJobId`. They inherit the parent's ownership
+with caller fields taking precedence. Identical requests in distinct trees
+stay separate. Inspect descendants with `tree` and request cancellation with
+`cancelTree`, both taking `jobId`. Generic cancellation propagates to current
+generic descendants. A MedTracker root is valid for `cancelTree`. The
+returned IDs identify only generic jobs asked to stop. Direct cancellation
+of a MedTracker job remains disabled.
+
+```sh
+swamp behavior run puepue transfer --json \
+  --input '{"jobId":"YOUR_JOB_ID","owner":{"agentId":"worker-2","sessionId":"session-2"}}'
+swamp behavior run puepue session --json --input sessionId=session-2
+swamp behavior run puepue session --json --input '{"sessionId":"session-2","ended":true}'
+```
+
+Transfer updates a generic job's owner fields while preserving its ancestry.
+Agents can send explicit heartbeats via `session`. After 90 seconds without
+a refresh, `schedule.sessionState` changes from live to stale. Ended requires
+an explicit signal. Session state never triggers automatic cancellation.
+
+## Templates, history and live output
+
+Save trusted commands in the submitting checkout's
+`.swamp/puepue-templates.json`, for example
+`{"hello":{"cwd":"/tmp","argv":["/bin/echo","hello"]}}`.
+Run `swamp behavior run puepue template --input name=hello --json`.
+Only set `allowReplay` on templates or submissions if the working directory
+and arguments can be retained until pruning. In the original checkout,
+`retry` accepts a failed or timed-out generic job ID and `requeue` accepts a
+known finished generic job ID. Both create a fresh job using the current
+environment and source, recording the old ID in `labels.replayOf`.
+
+```sh
+runner=.swamp/puepue-target/release/puepue
+"$runner" watch '{"queue":"builds"}'
+"$runner" dashboard '{"queue":"builds","once":true}'
+swamp behavior run puepue prune --json --input '{"queue":"builds","days":30}'
+```
+
+Watch prints changed snapshots as newline-delimited JSON. Independent
+readers sample once per second and may miss intermediate transitions.
+The dashboard includes a short escaped tail of filtered output. Treat the
+terminal as sensitive. Both commands accept list filters and `once`.
+Prune previews eligible IDs. Add `"apply":true` to permanently delete those
+job directories, including logs and replay arguments. Minimum age is one
+day. Active, unknown, locked, referenced and idempotency records and pending
+callbacks are protected. Swamp data artifacts are managed separately.
+
+## Verification and releases
+
+Run `scripts/check.sh` with Rust, Clippy, rustfmt and Deno. Follow with
+`scripts/package.sh` and `scripts/smoke.sh --offline` to test the installed
+binary and behaviour. Run `scripts/smoke.sh` with an authenticated Swamp CLI
+for manifest checks, workflow validation and a disposable workflow run.
+The MedTracker example is validated without launching a verification job.
+
+For a binary install, verify the matching archive in the download directory
+with `shasum -a 256 -c puepue-darwin-aarch64.tar.gz.sha256` (substitute
+`linux-x86_64` on Linux). Extract into an empty directory. From the target
+Swamp checkout run the extracted `install.sh` by absolute path. It refuses to
+overwrite existing files. Use the archive for the native runner. The Swamp
+manifest alone does not install it.
+
+If you already pulled the extension from the Swamp registry, extract the
+matching runner archive and install just its binary from your Swamp checkout.
+Use the GitHub release linked in that registry version's release notes.
+
+```sh
+mkdir -p .swamp/puepue-target/release
+install -m 755 "$PUEPUE_ARCHIVE_DIR/bin/puepue" .swamp/puepue-target/release/
+```
+
+Set `PUEPUE_ARCHIVE_DIR` to the absolute path of the verified, extracted archive.
+
+GitHub Actions builds both platforms and audits dependencies. Authenticated
+workflow tests run on pushes to main when both `SWAMP_API_KEY` and
+`SWAMP_SIGNIN_TOKEN` are configured. Keep these out of pull request jobs.
+Enable Renovate for this repository to receive update PRs. After a successful
+main run, preview the required check with `scripts/require-checks.sh`. Only
+use `--apply` when authorised to create the GitHub ruleset.
+
+Release automation is off by default. Configure `RELEASE_PLEASE_TOKEN` for
+release PRs and tags and set repository variable `PUEPUE_RELEASES=true` to
+enable it. Conventional Commits drive the archive version in `version.txt`.
+The Swamp date version and internal crate version are independent. Merging
+a release PR triggers archive checksums, provenance and GitHub release
+uploads. Swamp registry publication is separate.
+
+### Rollout checklist
+
+Use Ruby 3.1 or later, GitHub CLI, Git and jq from the standalone Puepue
+checkout. Run `ruby scripts/rollout.rb` to inspect GitHub without writing.
+The JSON reports the main commit, check and ruleset status, missing secret
+names, release switch, Renovate config and any open onboarding PR. Review
+overlapping Renovate proposals before merging. The local configuration
+keeps automatic merging off.
+
+1. Run `ruby scripts/rollout_test.rb` with Minitest and
+   `scripts/publish_test.sh` to exercise the rollout controls offline.
+   Review the diff and commit the extension as a single commit on a
+   `codex/` feature branch based directly on current main.
+2. Run `scripts/publish.sh` to preview the destination and scope. After
+   authorisation, supply `scripts/publish.sh --apply /path/to/reviewed-body.md`.
+   Keep the PR body outside the checkout. The script checks origin, history
+   and changed paths, then tests, packages and runs the authenticated smoke
+   test before pushing the branch and opening a ready PR. It reuses an
+   existing matching PR. It never merges. Check both native runners with
+   `gh pr checks NUMBER --watch -R damacus/puepue`.
+3. After merge and a green main run, preview `ruby scripts/rollout.rb protect`.
+   Add `--apply` only to create the reviewed ruleset. A conflicting ruleset
+   needs manual review. The policy lives in `.github/main-ruleset.json`.
+4. Configure the three repository secrets through GitHub's secret settings
+   or interactive `gh secret set NAME -R damacus/puepue`. Never pass values
+   in arguments. The status check can confirm presence only.
+5. Preview `ruby scripts/rollout.rb enable`. With release approval, add
+   `--apply` to enable release automation for future main pushes. This
+   requires green checks, active protection and all three secrets.
+   When enabled, missing Swamp credentials fail the main build. Set
+   `PUEPUE_RELEASES=false` to pause subsequent release runs.
+6. The release job checks the tag against the build commit before fetching
+   CI artifacts and again before upload. A mismatch stops the workflow and
+   may leave a release without archives. After upload, it downloads both
+   published packages and checks their
+   SHA-256 files and GitHub attestations against the tagged commit, main
+   ref and release workflow. Recheck using `ruby scripts/rollout.rb verify v0.2.0`
+   with the actual tag. A failed check after upload requires investigation.
+   It does not remove the published assets.
