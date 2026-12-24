@@ -45,7 +45,8 @@ for name in check package smoke; do
   chmod +x "scripts/$name.sh"
 done
 echo body > .git/body
-git add scripts
+echo 'Test licence file' > LICENSE
+git add LICENSE scripts
 echo "bin/" >> .git/info/exclude
 git commit -qm 'feat: test branch'
 reject() {

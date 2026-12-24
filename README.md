@@ -292,6 +292,17 @@ Swamp checkout run the extracted `install.sh` by absolute path. It refuses to
 overwrite existing files. Use the archive for the native runner. The Swamp
 manifest alone does not install it.
 
+If you already pulled the extension from the Swamp registry, extract the
+matching runner archive and install just its binary from your Swamp checkout.
+Use the GitHub release linked in that registry version's release notes.
+
+```sh
+mkdir -p .swamp/puepue-target/release
+install -m 755 "$PUEPUE_ARCHIVE_DIR/bin/puepue" .swamp/puepue-target/release/
+```
+
+Set `PUEPUE_ARCHIVE_DIR` to the absolute path of the verified, extracted archive.
+
 GitHub Actions builds both platforms and audits dependencies. Authenticated
 workflow tests run on pushes to main when both `SWAMP_API_KEY` and
 `SWAMP_SIGNIN_TOKEN` are configured. Keep these out of pull request jobs.

@@ -17,7 +17,7 @@ git diff --stat "$base" "$sha"
 git diff --name-only "$base" "$sha" | while IFS= read -r path; do
   case "$path" in
     .github/*|extensions/puepue/*|extensions/behaviors/puepue.ts|scripts/*|examples/puepue.yaml|examples/workflow-medtracker-check.yaml) ;;
-    README.md|manifest.yaml|deno.lock|renovate.json|release-please-config.json|.release-please-manifest.json|version.txt) ;;
+    LICENSE|README.md|manifest.yaml|deno.lock|renovate.json|release-please-config.json|.release-please-manifest.json|version.txt) ;;
     *) fail "Unexpected extension path $path" ;;
   esac
 done

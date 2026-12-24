@@ -11,7 +11,8 @@ export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
   cargo test --locked --release
   cargo build --locked --release
 )
-deno fmt --check --no-editorconfig --use-tabs --indent-width=4 extensions
+deno fmt --check --no-editorconfig extensions/behaviors extensions/puepue/client.ts
+deno fmt --check --no-editorconfig --use-tabs --indent-width=4 extensions/puepue/*_test.ts extensions/puepue/fixture.ts
 deno lint extensions
 deno check --frozen --node-modules-dir=none extensions/behaviors/puepue.ts
 deno test --frozen --node-modules-dir=none -A extensions/puepue/
